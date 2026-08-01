@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import copy
+import json
 import math
 import os
 import sys
@@ -75,9 +76,9 @@ class Workspace(object):
         self.step = 0
 
         # instantiating the reward model
-        self.reward_model = RewardModel(
-            self.env.observation_space.shape[0],
-            self.env.action_space.shape[0],
+        _ds = self.env.observation_space.shape[0]
+        _da = self.env.action_space.shape[0]
+        _rm_kwargs = dict(
             ensemble_size=cfg.ensemble_size,
             size_segment=cfg.segment,
             activation=cfg.activation,
@@ -99,6 +100,30 @@ class Workspace(object):
             hidden_dim=getattr(cfg, "rm_hidden_dim", 256),
             num_layers=getattr(cfg, "rm_num_layers", 3),
             output_activation=getattr(cfg, "rm_output_activation", "tanh"))
+
+        # ---- Stage F: drifting scripted teacher (opt-in via cfg.drift_enabled) ----
+        if getattr(cfg, "drift_enabled", False):
+            from drifting_reward_model import DriftingRewardModel
+            import drift_features
+            fkind = getattr(cfg, "drift_feature", "random")
+            if fkind == "selected":
+                _ff = drift_features.make_selected_features(
+                    _ds, _da, obs_indices=list(cfg.drift_obs_indices),
+                    control_cost=getattr(cfg, "drift_control_cost", True))
+            else:  # turnkey: task-agnostic random projection features
+                _ff = drift_features.make_random_projection_features(
+                    _ds, _da, d=getattr(cfg, "drift_feature_dim", 6),
+                    seed=getattr(cfg, "drift_seed", 0))
+            self.reward_model = DriftingRewardModel(
+                _ds, _da, feature_fn=_ff, feature_dim=_ff.d,
+                drift=getattr(cfg, "drift_model", "SAT"),
+                drift_lambda=getattr(cfg, "drift_lambda", 0.2),
+                drift_alpha=getattr(cfg, "drift_alpha", 0.5),
+                drift_seed=getattr(cfg, "drift_seed", 0),
+                drift_T=getattr(cfg, "drift_T", None),
+                **_rm_kwargs)
+        else:
+            self.reward_model = RewardModel(_ds, _da, **_rm_kwargs)
 
         # ---- performative-gradient diagnostic hooks -----------------------
         if os.environ.get("PD_ENABLE", "0") == "1":
@@ -198,6 +223,39 @@ class Workspace(object):
         print("Reward function is updated!! ACC: " + str(total_acc))
         self.logger.log('train/reward_model_acc', total_acc, self.step)
 
+    def _advance_drift(self):
+        """Stage F: log w_t (labelled this round) THEN advance the drift, once per
+        feedback round (plan: log before step)."""
+        rm = self.reward_model
+        if not hasattr(rm, "drift_step"):
+            return
+        rm.refresh_profile()                    # freshest achieved profile m
+        dm = rm.drift_metrics()                 # log w_t + J's BEFORE advancing
+        self.logger.log('train/drift_w_dist_from_w0', dm['w_dist_from_w0'], self.step)
+        self.logger.log('train/drift_w_entropy', dm['w_entropy'], self.step)
+        self.logger.log('train/drift_w_argmax', dm['w_argmax'], self.step)
+        self.logger.log('train/drift_J_init', dm['J_init'], self.step)
+        self.logger.log('train/drift_J_current', dm['J_current'], self.step)
+        # Robust dedicated dump (independent of the B-Pref logger's key/format gating):
+        # one line per feedback round with w_t + J's, BEFORE the drift advances.
+        rec = dict(step=int(self.step), total_feedback=int(self.total_feedback),
+                   labeled_feedback=int(self.labeled_feedback), **dm)
+        with open(os.path.join(self.work_dir, "drift_log.jsonl"), "a") as fh:
+            fh.write(json.dumps(rec) + "\n")
+        # ranking-validity export: pair this round's comparison design (labelled by
+        # the CURRENT w_t) with w_t and the deployed policy's achieved profile m_t.
+        if hasattr(rm, "pop_round_export"):
+            s1, s2, lbl = rm.pop_round_export()
+            if not hasattr(self, "_rank_export"):
+                self._rank_export = []
+            self._rank_export.append(dict(
+                step=int(self.step), t=int(dm['drift_t']),
+                w=np.asarray(rm.w, np.float32), m=np.asarray(rm.m, np.float32),
+                sphi1=s1, sphi2=s2, lbl=lbl))
+            with open(os.path.join(self.work_dir, "ranking_export.pkl"), "wb") as fh:
+                pkl.dump(self._rank_export, fh)
+        rm.drift_step(self.step)
+
     def run(self):
         episode, episode_reward, done = 0, 0, True
         if self.log_success:
@@ -276,6 +334,7 @@ class Workspace(object):
                 self.reward_model.env_step = self.step
                 self.learn_reward(first_flag=1)
                 self.reward_model.pre_relabel_logging(self.step)
+                self._advance_drift()               # Stage F: advance drifting teacher
                 # relabel buffer
                 self.replay_buffer.relabel_with_predictor(self.reward_model)
                 
@@ -317,6 +376,7 @@ class Workspace(object):
                         self.reward_model.env_step = self.step
                         self.learn_reward()
                         self.reward_model.pre_relabel_logging(self.step)
+                        self._advance_drift()       # Stage F: advance drifting teacher
                         self.replay_buffer.relabel_with_predictor(self.reward_model)
                     elif getattr(self.cfg, 'keep_relabeling_after_budget', False) and self.labeled_feedback > 0:
                         # Budget exhausted: retrain RM on existing preference data and

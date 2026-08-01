@@ -31,6 +31,24 @@ rm_hidden_dim: 256
 rm_num_layers: 3
 rm_output_activation: tanh
 
+# ---- Stage F: drifting scripted teacher (drifted-grader study) ----
+# Opt-in. When drift_enabled, the teacher scores segments by w_t . phi(s,a) instead
+# of the env reward, and w_t drifts as a function of the agent's achieved behaviour.
+# NOTE: for the Bradley-Terry teacher, set teacher_beta > 0 (e.g. 10). The default
+# teacher_beta=-1 means perfectly-rational argmax (no BT noise). teacher_eps_equal>0
+# routes to train_soft_reward automatically (handles the -1 tie sentinel).
+drift_enabled: false
+drift_model: SAT            # NONE | SAT (primary, ordering-changing) | EXO | REPLAY
+drift_lambda: 0.2           # drift rate
+drift_alpha: 0.5            # EMA rate for the achieved feature profile m
+drift_seed: 0               # seeds w0, the random feature projection, EXO endpoint
+drift_T: null               # horizon for EXO schedule (feedback rounds); null->100
+drift_feature: random       # random (turnkey, task-agnostic) | selected (hand dims)
+drift_feature_dim: 6        # d, for drift_feature=random
+# for drift_feature=selected, set these to YOUR env's obs layout:
+drift_obs_indices: [0, 1, 2]
+drift_control_cost: true
+
 # When true, after max_feedback is exhausted keep retraining the RM on existing
 # preference data and relabeling the replay buffer at the num_interact cadence.
 # Prevents the forced-freeze that makes frequent_relabel an invalid negative control.
